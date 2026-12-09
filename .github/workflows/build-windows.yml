@@ -1,8 +1,13 @@
 name: 打包 Windows exe
 
-# 手动点击运行即可，不需要 pushes
+# push 自动触发；也保留手动触发
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: write   # 允许创建 Release 并上传附件
 
 jobs:
   build:
@@ -22,21 +27,31 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pyinstaller websocket-client
 
-      - name: 用 PyInstaller 打包exe
+      - name: 用 PyInstaller 打包 exe
         run: |
-          python -m PyInstaller --onedir --windowed --clean --name "登录密码加密检测工具" gui.py
+          python -m PyInstaller --onedir --windowed --clean --name "LoginEncryptChecker" gui.py
 
       - name: 复制使用说明到打包目录
         run: |
-          copy README.md "dist\登录密码加密检测工具\使用说明.txt"
+          copy README.md "dist\LoginEncryptChecker\使用说明.txt"
 
       - name: 压缩为 zip
         run: |
-          Compress-Archive -Path "dist\登录密码加密检测工具\*" -DestinationPath "登录密码加密检测工具_Windows.zip" -Force
+          Compress-Archive -Path "dist\LoginEncryptChecker\*" -DestinationPath "LoginEncryptChecker_Windows.zip" -Force
 
-      - name: 上传可下载文件
+      - name: 创建 Release 并上传可下载文件
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: windows-build-${{ github.sha }}
+          name: Windows 版 exe（自动构建）
+          body: 登录密码加密检测工具 Windows 版，解压后运行 LoginEncryptChecker.exe。
+          files: LoginEncryptChecker_Windows.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 上传 Artifact（备用）
         uses: actions/upload-artifact@v4
         with:
-          name: 登录密码加密检测工具_Windows
-          path: 登录密码加密检测工具_Windows.zip
+          name: LoginEncryptChecker_Windows
+          path: LoginEncryptChecker_Windows.zip
           retention-days: 30
