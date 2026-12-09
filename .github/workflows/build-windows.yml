@@ -1,17 +1,16 @@
-name: 打包 Windows exe
+name: 打包统一版 exe（网页 + CS 客户端）
 
-# push 自动触发；也保留手动触发
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: write   # 允许创建 Release 并上传附件
+  contents: write
 
 jobs:
   build:
-    runs-on: windows-latest   # 免费 Windows 云主机
+    runs-on: windows-latest
 
     steps:
       - name: 检出代码
@@ -27,31 +26,22 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pyinstaller websocket-client
 
-      - name: 用 PyInstaller 打包 exe
+      - name: 打包统一版 exe
         run: |
-          python -m PyInstaller --onedir --windowed --clean --name "LoginEncryptChecker" gui.py
+          python -m PyInstaller --onedir --windowed --clean --name "EncryptChecker" main.py
 
-      - name: 复制使用说明到打包目录
-        run: |
-          copy README.md "dist\LoginEncryptChecker\使用说明.txt"
+      - name: 复制说明
+        run: copy README.md "dist\EncryptChecker\使用说明.txt"
 
-      - name: 压缩为 zip
-        run: |
-          Compress-Archive -Path "dist\LoginEncryptChecker\*" -DestinationPath "LoginEncryptChecker_Windows.zip" -Force
+      - name: 压缩
+        run: Compress-Archive -Path "dist\EncryptChecker\*" -DestinationPath "EncryptChecker_Windows.zip" -Force
 
-      - name: 创建 Release 并上传可下载文件
+      - name: 发布 Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: windows-build-${{ github.sha }}
-          name: Windows 版 exe（自动构建）
-          body: 登录密码加密检测工具 Windows 版，解压后运行 LoginEncryptChecker.exe。
-          files: LoginEncryptChecker_Windows.zip
+          tag_name: unified-windows-${{ github.sha }}
+          name: 加密检测工具统一版 Windows exe（网页 + CS 客户端）
+          body: 解压后运行 EncryptChecker.exe，启动时选择网页或 CS 客户端模式。
+          files: EncryptChecker_Windows.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: 上传 Artifact（备用）
-        uses: actions/upload-artifact@v4
-        with:
-          name: LoginEncryptChecker_Windows
-          path: LoginEncryptChecker_Windows.zip
-          retention-days: 30
