@@ -275,12 +275,19 @@ class ProxyServer:
             text_body = body.decode("utf-8", "replace")
             ct = headers.get("Content-Type", headers.get("content-type", ""))
             params = parse_post_data(text_body, ct, method, url)
+            wrapper = params.get("_encoding", "")
             for k, v in params.items():
+                if k.startswith("_"):
+                    continue
                 if _is_password_key(k):
                     rec.password_field = k
                     rec.password_value = v
                     name, conf, _ = classify_value(v, k)
-                    rec.algorithm = name
+                    if wrapper:
+                        rec.algorithm = f"{wrapper} → 内层 {name}"
+                        rec.note = f"整个请求体被 {wrapper}；解码后密码字段为 {name}。"
+                    else:
+                        rec.algorithm = name
                     rec.confidence = conf
                     break
             if not rec.password_field:

@@ -14,7 +14,8 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 
 MODES = [
     ("web", "网页登录检测", "输入网址 → 自动打开 Chrome → 登录后抓取数据包并识别加密算法"),
-    ("cs", "CS 客户端检测", "启动本地代理 → 客户端走代理并登录 → 实时识别加密算法（不解密 HTTPS）"),
+    ("cs", "CS 客户端检测（代理）", "启动本地代理 → 客户端走代理并登录 → 实时识别加密算法（不解密 HTTPS）"),
+    ("pcap", "抓包文件分析（pcapng）", "导入 Wireshark/tcpdump 抓的包 → 离线识别登录加密算法（客户端不走代理时用）"),
 ]
 
 
@@ -25,17 +26,21 @@ def launch(mode: str):
         sys.path.insert(0, os.path.join(BASE, "web"))
         import gui as web_gui
         web_gui.main()
-    else:
+    elif mode == "cs":
         sys.path.insert(0, os.path.join(BASE, "cs"))
         import gui as cs_gui
         cs_gui.main()
+    else:  # pcap
+        sys.path.insert(0, os.path.join(BASE, "cs"))
+        import pcap_gui
+        pcap_gui.main()
     root.destroy()
 
 
 def show_selector():
     root = tk.Tk()
     root.title("加密检测工具")
-    root.geometry("520x320")
+    root.geometry("560x420")
     root.resizable(False, False)
 
     ttk.Label(root, text="请选择检测模式", font=("Microsoft YaHei UI", 16, "bold")).pack(pady=20)

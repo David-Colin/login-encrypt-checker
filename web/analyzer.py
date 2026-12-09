@@ -138,6 +138,26 @@ def parse_post_data(post_data: str, content_type: str, method: str, url: str) ->
     ct = content_type.lower()
     data = post_data.strip()
 
+    # 新增：整个请求体是 Base64(JSON) 的情况（如 eyJ1c2VybmFtZSI6...，
+    # 解码后为 {"username":"admin","password":"123456"}）。
+    # 先把 data 里的非 Base64 尾随字符（如下一条请求的起始）截掉。
+    m = re.match(r"^([A-Za-z0-9+/]+={0,2})", data)
+    if m:
+        candidate = m.group(1)
+        if len(candidate) >= 8 and len(candidate) % 4 == 0:
+            try:
+                decoded = base64.b64decode(candidate, validate=True).decode("utf-8")
+                obj = json.loads(decoded)
+                if isinstance(obj, dict) and any(_is_password_key(k) for k in obj):
+                    result["_encoding"] = "Base64(JSON 整体编码)"
+                    for k, v in obj.items():
+                        result[str(k)] = str(v)
+                    # 保留原文，便于报告展示
+                    result["_raw_body"] = candidate
+                    return result
+            except Exception:
+                pass
+
     if "application/json" in ct or data.startswith("{") or data.startswith("["):
         try:
             obj = json.loads(data)
