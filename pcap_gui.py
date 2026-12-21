@@ -7,6 +7,7 @@ pcapng 离线分析图形界面：拖入 Wireshark 抓的包，直接识别登�
 
 import os
 import platform
+from paths import default_save_dir
 import queue
 import threading
 import tkinter as tk
@@ -30,8 +31,13 @@ class PcapApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("pcapng 抓包分析 - 登录加密识别")
-        self.root.geometry("1000x720")
-        self.root.minsize(860, 600)
+        # 按屏幕自适应，避免底部按钮被裁切
+        self.root.update_idletasks()
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        w = min(1180, max(900, int(sw * 0.72)))
+        h = min(940, max(680, int(sh * 0.80)))
+        self.root.geometry(f"{w}x{h}")
+        self.root.minsize(880, 620)
         self.msg_queue = queue.Queue()
         self.rows: list[PcapRequest] = []
         self.report = ""
@@ -63,7 +69,7 @@ class PcapApp:
         result = ttk.LabelFrame(main, text=" ② 识别结果 ", padding=10)
         result.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
         cols = ("seq", "method", "url", "field", "value", "algo", "conf")
-        self.tree = ttk.Treeview(result, columns=cols, show="headings", height=14)
+        self.tree = ttk.Treeview(result, columns=cols, show="headings", height=8)
         heads = {"seq": ("#", 45), "method": ("方法", 65), "url": ("地址", 280),
                  "field": ("密码字段", 100), "value": ("密码值", 150),
                  "algo": ("识别算法", 260), "conf": ("置信度", 70)}
@@ -76,17 +82,25 @@ class PcapApp:
         sb.pack(side=tk.RIGHT, fill=tk.Y)
         self.tree.configure(yscrollcommand=sb.set)
 
-        detail = ttk.LabelFrame(main, text=" ③ 详情 / 报告 ", padding=8)
-        detail.pack(fill=tk.BOTH, pady=(8, 0))
-        self.detail = tk.Text(detail, height=8, wrap=tk.WORD, font=_font(10, mono=True), bg="#fafafa")
-        self.detail.pack(fill=tk.BOTH, expand=True)
-
+        # --- 底部按钮行：先 pack 到底部，保证永远可见（不被上方 expand 区块挤出）---
         bar = ttk.Frame(main)
-        bar.pack(fill=tk.X, pady=(8, 0))
+        bar.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
         ttk.Button(bar, text="导出报告 (.txt)", command=self.on_export).pack(side=tk.LEFT)
         ttk.Button(bar, text="复制结论", command=self.on_copy).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(bar, text="保存未识别数据包", command=self.on_save_unidentified).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(bar, text="保存全部数据包", command=self.on_save_all).pack(side=tk.LEFT, padx=(6, 0))
+        self.save_dir_var = tk.StringVar(value=default_save_dir())
+        ttk.Entry(bar, textvariable=self.save_dir_var, width=26).pack(side=tk.LEFT, padx=(6, 0))
         self.count = tk.StringVar(value="共 0 条")
         ttk.Label(bar, textvariable=self.count, font=_font(10), foreground="#555").pack(side=tk.RIGHT)
+
+        detail = ttk.LabelFrame(main, text=" ③ 详情 / 报告 ", padding=8)
+        detail.pack(fill=tk.X, pady=(8, 0))
+        self.detail = tk.Text(detail, height=4, wrap=tk.WORD, font=_font(10, mono=True), bg="#fafafa")
+        _dsb = ttk.Scrollbar(detail, orient=tk.VERTICAL, command=self.detail.yview)
+        _dsb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.detail.configure(yscrollcommand=_dsb.set)
+        self.detail.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
     def _drain(self):
         try:
@@ -161,6 +175,44 @@ class PcapApp:
         self.root.clipboard_clear()
         self.root.clipboard_append(self.report)
         self.status.set("报告已复制到剪贴板")
+
+    def _get_save_dir(self) -> str:
+        d = self.save_dir_var.get().strip()
+        if not d or not os.path.isdir(d):
+            d = filedialog.askdirectory(title="选择保存目录") or ""
+            if d:
+                self.save_dir_var.set(d)
+        return d
+
+    def on_save_unidentified(self):
+        from pcap_save import save_unidentified
+        if not self.rows:
+            messagebox.showinfo("提示", "还没有分析结果。")
+            return
+        d = self._get_save_dir()
+        if not d:
+            return
+        out, n = save_unidentified(self.rows, d)
+        if n == 0:
+            messagebox.showinfo("提示", "没有需要保存的未识别数据包（所有登录包都已识别或为 HTTPS）。")
+        else:
+            messagebox.showinfo("已保存", f"已保存 {n} 条未识别数据包到:\n{out}\n\n下次可直接导入这些文件分析，无需重新抓包。")
+            self.status.set(f"已保存 {n} 条未识别数据包")
+
+    def on_save_all(self):
+        from pcap_save import save_all
+        if not self.rows:
+            messagebox.showinfo("提示", "还没有分析结果。")
+            return
+        d = self._get_save_dir()
+        if not d:
+            return
+        out, n = save_all(self.rows, d)
+        if n == 0:
+            messagebox.showinfo("提示", "没有可保存的登录数据包。")
+        else:
+            messagebox.showinfo("已保存", f"已保存 {n} 条登录数据包到:\n{out}")
+            self.status.set(f"已保存 {n} 条登录数据包")
 
 
 def main():

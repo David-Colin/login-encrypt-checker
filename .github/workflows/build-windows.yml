@@ -1,4 +1,4 @@
-name: 打包统一版 exe（网页 + CS 客户端）
+name: 打包 Windows exe
 
 on:
   push:
@@ -26,22 +26,22 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pyinstaller websocket-client scapy
 
-      - name: 打包统一版 exe
+      - name: PyInstaller 打包 exe
         run: |
-          python -m PyInstaller --onedir --windowed --clean --name "EncryptChecker" main.py
+          python -m PyInstaller --onedir --windowed --clean --name "传输协议检测工具" --icon "app_icon.ico" --hidden-import scapy --hidden-import websocket main.py
 
       - name: 复制说明
-        run: copy README.md "dist\EncryptChecker\使用说明.txt"
+        run: copy README.md "dist\传输协议检测工具\使用说明.txt"
 
       - name: 压缩
-        run: Compress-Archive -Path "dist\EncryptChecker\*" -DestinationPath "EncryptChecker_Windows.zip" -Force
+        run: Compress-Archive -Path "dist\传输协议检测工具\*" -DestinationPath "传输协议检测工具_Windows.zip" -Force
 
       - name: 发布 Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: unified-windows-${{ github.sha }}
-          name: 加密检测工具统一版 Windows exe（网页 + CS 客户端）
-          body: 解压后运行 EncryptChecker.exe，启动时选择网页或 CS 客户端模式。
-          files: EncryptChecker_Windows.zip
+          tag_name: win-${{ github.sha }}
+          name: 传输协议检测工具 Windows 版
+          body: 解压后运行 传输协议检测工具.exe（Windows 版，含五种检测模式）。
+          files: 传输协议检测工具_Windows.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

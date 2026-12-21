@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import platform
+from paths import default_save_dir
 import queue
 import threading
 import time
@@ -44,9 +45,14 @@ def _font(size: int, bold: bool = False, mono: bool = False) -> tuple:
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("CS 客户端加密检测工具 - 等保测评辅助")
-        self.root.geometry("1060x760")
-        self.root.minsize(900, 640)
+        self.root.title("传输协议检测工具 - CS 客户端")
+        # 按屏幕大小自适应，避免内容超出屏幕导致底部按钮被裁切
+        self.root.update_idletasks()
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        w = min(1180, max(900, int(sw * 0.72)))
+        h = min(940, max(680, int(sh * 0.80)))
+        self.root.geometry(f"{w}x{h}")
+        self.root.minsize(880, 620)
 
         self.server: Optional[ProxyServer] = None
         self.msg_queue: queue.Queue = queue.Queue()
@@ -75,14 +81,16 @@ class App:
         row = ttk.Frame(ctrl)
         row.pack(fill=tk.X)
         ttk.Label(row, text="监听地址:").pack(side=tk.LEFT)
-        self.host_var = tk.StringVar(value="127.0.0.1")
+        self.host_var = tk.StringVar(value="0.0.0.0")
         ttk.Entry(row, textvariable=self.host_var, width=14).pack(side=tk.LEFT, padx=(4, 12))
         ttk.Label(row, text="端口:").pack(side=tk.LEFT)
         self.port_var = tk.StringVar(value="8888")
         ttk.Entry(row, textvariable=self.port_var, width=8).pack(side=tk.LEFT, padx=(4, 12))
 
+        self.btn_ip = ttk.Button(row, text="显示本机IP", command=self.on_show_ip)
+        self.btn_ip.pack(side=tk.LEFT, padx=(6, 0))
         self.btn_start = ttk.Button(row, text="启动代理", command=self.on_start)
-        self.btn_start.pack(side=tk.LEFT)
+        self.btn_start.pack(side=tk.LEFT, padx=(6, 0))
         self.btn_stop = ttk.Button(row, text="停止代理", command=self.on_stop, state=tk.DISABLED)
         self.btn_stop.pack(side=tk.LEFT, padx=(6, 0))
         self.btn_clear = ttk.Button(row, text="清空记录", command=self.on_clear)
@@ -92,17 +100,30 @@ class App:
         ttk.Label(ctrl, textvariable=self.status_var, font=_font(11, bold=True),
                   foreground="#1a6fb5").pack(anchor=tk.W, pady=(8, 0))
 
-        hint = ("让客户端走代理：Windows 系统代理设置 / Linux 与国产系统设 http_proxy 环境变量 / "
-                "客户端设置里填 127.0.0.1:8888。HTTPS 请求只记录域名，不解密，直接标注 HTTPS。")
+        hint = ("【客户端在同机】代理填 127.0.0.1:8888。\n"
+                "【客户端在另一台主机】监听地址保持 0.0.0.0，点【显示本机IP】拿到本机地址，"
+                "在目标主机的客户端/系统代理里填「本机IP:8888」（切勿填 127.0.0.1，那指向客户端自己）。"
+                "确保两台机器网络互通、防火墙放行 8888 端口。HTTPS 只记录域名不解密。")
         ttk.Label(ctrl, text=hint, style="Sub.TLabel", wraplength=980,
                   justify=tk.LEFT).pack(anchor=tk.W, pady=(6, 0))
 
+        # --- 底部按钮行（先 pack 到底部，保证永远可见，不被上方 expand 区块挤出）---
+        btn_row = ttk.Frame(main)
+        btn_row.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
+        ttk.Button(btn_row, text="导出全部结果 (.txt)", command=lambda: self.on_export(False)).pack(side=tk.LEFT)
+        ttk.Button(btn_row, text="仅导出登录相关 (.txt)", command=lambda: self.on_export(True)).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(btn_row, text="保存未识别数据包", command=lambda: self.on_save(True)).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(btn_row, text="保存全部数据包", command=lambda: self.on_save(False)).pack(side=tk.LEFT, padx=(6, 0))
+        self.save_dir_var = tk.StringVar(value=default_save_dir())
+        ttk.Entry(btn_row, textvariable=self.save_dir_var, width=26).pack(side=tk.LEFT, padx=(6, 0))
+        self.count_var = tk.StringVar(value="共 0 条")
+        ttk.Label(btn_row, textvariable=self.count_var, style="Sub.TLabel").pack(side=tk.RIGHT)
         # --- 结果表 ---
         result = ttk.LabelFrame(main, text=" ② 实时抓取结果 ", padding=10)
         result.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
 
         columns = ("time", "method", "target", "field", "value", "algo", "conf")
-        self.tree = ttk.Treeview(result, columns=columns, show="headings", height=16)
+        self.tree = ttk.Treeview(result, columns=columns, show="headings", height=8)
         headings = {
             "time": ("时间", 70), "method": ("方法", 70), "target": ("地址 / 域名", 320),
             "field": ("密码字段", 110), "value": ("密码值(截断)", 180),
@@ -121,18 +142,14 @@ class App:
         # 详情区
         detail_frame = ttk.LabelFrame(main, text=" ③ 选中请求详情 ", padding=8)
         detail_frame.pack(fill=tk.X, pady=(8, 0))
-        self.detail = tk.Text(detail_frame, height=5, wrap=tk.WORD, font=_font(10, mono=True),
+        self.detail = tk.Text(detail_frame, height=4, wrap=tk.WORD, font=_font(10, mono=True),
                               bg="#fafafa", relief=tk.FLAT)
-        self.detail.pack(fill=tk.X)
+        _dsb = ttk.Scrollbar(detail_frame, orient=tk.VERTICAL, command=self.detail.yview)
+        _dsb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.detail.configure(yscrollcommand=_dsb.set)
+        self.detail.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
 
-        # 导出
-        btn_row = ttk.Frame(main)
-        btn_row.pack(fill=tk.X, pady=(8, 0))
-        ttk.Button(btn_row, text="导出全部结果 (.txt)", command=lambda: self.on_export(False)).pack(side=tk.LEFT)
-        ttk.Button(btn_row, text="仅导出登录相关 (.txt)", command=lambda: self.on_export(True)).pack(side=tk.LEFT, padx=(6, 0))
-        self.count_var = tk.StringVar(value="共 0 条")
-        ttk.Label(btn_row, textvariable=self.count_var, style="Sub.TLabel").pack(side=tk.RIGHT)
 
     # ------------------------------------------------------------------ #
     def _log_queue(self, msg: str) -> None:
@@ -198,6 +215,39 @@ class App:
         self.detail.insert(tk.END, "\n".join(lines))
 
     # ------------------------------------------------------------------ #
+    def on_show_ip(self) -> None:
+        """显示本机所有网卡 IP，便于在目标主机上填写代理地址。"""
+        import socket
+        ips = []
+        try:
+            hostname = socket.gethostname()
+            # 方法1：getaddrinfo
+            for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+                ip = info[4][0]
+                if ip not in ips and not ip.startswith("127."):
+                    ips.append(ip)
+        except Exception:
+            pass
+        try:
+            # 方法2：UDP 连外部地址获取出口 IP（不真正发包）
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            out_ip = s.getsockname()[0]
+            s.close()
+            if out_ip not in ips:
+                ips.insert(0, out_ip)
+        except Exception:
+            pass
+        if not ips:
+            messagebox.showinfo("本机 IP", "未自动获取到 IP，请手动执行 ipconfig / ifconfig 查看。")
+            return
+        port = self.port_var.get().strip() or "8888"
+        text = "本机 IP 地址（在目标主机的客户端代理里填这些地址 + 端口）：\n\n"
+        for ip in ips:
+            text += f"  http://{ip}:{port}\n"
+        text += "\n提示：客户端和本工具需网络互通，且防火墙放行该端口。"
+        messagebox.showinfo("本机 IP", text)
+
     def on_start(self) -> None:
         if self.server is not None:
             messagebox.showinfo("提示", "代理已在运行。")
@@ -263,6 +313,28 @@ class App:
         with open(path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
         self.status_var.set(f"已导出: {path}")
+
+    def on_save(self, only_unidentified: bool) -> None:
+        """保存原始数据包到指定目录，避免无法识别时重复抓包。"""
+        from capture_save import save_requests
+        if not self.rows:
+            messagebox.showinfo("提示", "还没有抓到任何数据。")
+            return
+        import os
+        d = self.save_dir_var.get().strip()
+        if not d or not os.path.isdir(d):
+            d = filedialog.askdirectory(title="选择保存目录") or ""
+            if d:
+                self.save_dir_var.set(d)
+        if not d:
+            return
+        out, n = save_requests(self.rows, d, only_unidentified=only_unidentified)
+        if n == 0:
+            messagebox.showinfo("提示", "没有符合条件的数据包需要保存。")
+        else:
+            label = "未识别" if only_unidentified else "全部"
+            messagebox.showinfo("已保存", f"已保存 {n} 条{label}数据包到:\n{out}")
+            self.status_var.set(f"已保存 {n} 条数据包到 {out}")
 
 
 def main() -> None:

@@ -52,6 +52,7 @@ class PcapRequest:
     is_login: bool = False
     is_https: bool = False      # TLS/CONNECT
     note: str = ""
+    raw: str = ""               # 完整原始 HTTP 请求（用于无法识别时保存）
 
     def summary(self) -> str:
         if self.is_https:
@@ -130,6 +131,7 @@ def parse_http_requests(data: bytes, src: str, dst: str, port: int) -> List[Pcap
         results.append(PcapRequest(
             seq=0, src=src, dst=dst, method=method, url=url, path=path,
             headers=headers, body=body,
+            raw=chunk,  # 保存完整原始请求（请求头+body），供无法识别时导出
         ))
     return results
 

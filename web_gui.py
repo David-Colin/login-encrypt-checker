@@ -8,7 +8,7 @@
   2. 点击【开始抓取】→ 自动打开 Chrome 并加载页面。
   3. 在打开的 Chrome 窗口中输入测试账号和密码，点击登录。
   4. 回到本工具点击【完成并分析】→ 自动分析数据包与页面 JS，输出报告。
-  5. 可【导出报告】保存为 txt，方便贴入等保测评记录。
+  5. 可【导出报告】保存为 txt。
 """
 
 from __future__ import annotations
@@ -18,6 +18,8 @@ import platform
 import queue
 import threading
 import time
+import urllib.error
+import urllib.request
 import tkinter as tk
 from tkinter import messagebox, ttk, filedialog
 from typing import Optional
@@ -44,7 +46,7 @@ def _font(size: int, bold: bool = False, mono: bool = False) -> tuple:
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("登录密码加密检测工具 - 等保测评辅助")
+        self.root.title("传输协议检测工具 - 网页登录检测")
         self.root.geometry("960x720")
         self.root.minsize(820, 620)
 
@@ -52,8 +54,13 @@ class App:
         self.msg_queue: queue.Queue = queue.Queue()
         self.analysis_result = None
         self.report_text = ""
+        self._http_check_url = ""
+        self._captured_requests = []
+        self._is_http_mode = False   # 是否为点击「检测 HTTP 协议」触发的抓取
 
         self._build_ui()
+        # 监听 URL 输入，输入 https 地址时自动检测 http 是否开启
+        self.url_var.trace_add("write", self._on_url_changed)
         self.root.after(100, self._drain_queue)
 
     # ------------------------------------------------------------------ #
@@ -66,7 +73,7 @@ class App:
         main.pack(fill=tk.BOTH, expand=True)
 
         ttk.Label(main, text="登录密码加密检测工具", style="Title.TLabel").pack(anchor=tk.W)
-        ttk.Label(main, text="等保测评辅助 · 抓取真实登录数据包并识别密码加密方式",
+        ttk.Label(main, text="抓取真实登录数据包并识别密码加密方式",
                   style="Sub.TLabel").pack(anchor=tk.W, pady=(2, 10))
 
         # --- 输入区 ---
@@ -90,6 +97,17 @@ class App:
                 "→ 回到此窗口点击【完成并分析】。请使用测试账号，勿用生产密码。")
         ttk.Label(input_frame, text=hint, style="Sub.TLabel", wraplength=900,
                   justify=tk.LEFT).pack(anchor=tk.W, pady=(8, 0))
+        # HTTPS 页面的 HTTP 开启检测结果
+        self.http_check_var = tk.StringVar(value="")
+        self.http_check_label = ttk.Label(input_frame, textvariable=self.http_check_var,
+                                          style="Sub.TLabel", wraplength=900, justify=tk.LEFT,
+                                          foreground="#c0392b")
+        self.http_check_label.pack(anchor=tk.W, pady=(4, 0))
+        # 检测到 HTTP 开放时显示的按钮：点击后用 http:// 协议重新抓取并分析
+        self.btn_http_grab = ttk.Button(
+            input_frame, text="🔍 检测 HTTP 协议下的登录加密",
+            command=self.on_http_grab, state=tk.DISABLED)
+        self.btn_http_grab.pack(anchor=tk.W, pady=(6, 0))
 
         # --- 状态区 ---
         status_frame = ttk.LabelFrame(main, text=" ② 运行状态 ", padding=10)
@@ -133,26 +151,121 @@ class App:
         self.msg_queue.put(("log", msg))
 
     def _drain_queue(self) -> None:
-        try:
-            while True:
+        while True:
+            try:
                 kind, payload = self.msg_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
                 if kind == "log":
                     ts = time.strftime("%H:%M:%S")
                     self.log_text.insert(tk.END, f"[{ts}] {payload}\n")
                     self.log_text.see(tk.END)
                 elif kind == "status":
                     self.status_var.set(payload)
+                elif kind == "http_check":
+                    self.http_check_var.set(payload)
+                    # 只要 HTTP 80 端口开放，就启用下方按钮，可用 http:// 协议重新抓取
+                    if "80 端口开放" in payload and "正在检测" not in payload:
+                        self.btn_http_grab.configure(state=tk.NORMAL)
+                    elif "正在检测" in payload:
+                        self.btn_http_grab.configure(state=tk.DISABLED)
                 elif kind == "done":
                     self._show_result(payload)
                 elif kind == "reset":
                     self.btn_start.configure(state=tk.NORMAL)
                     self.btn_done.configure(state=tk.DISABLED)
                     self.btn_stop.configure(state=tk.DISABLED)
-        except queue.Empty:
-            pass
+                elif kind == "session_closed":
+                    # 分析完成自动关闭浏览器后，恢复按钮状态
+                    self.btn_start.configure(state=tk.NORMAL)
+                    self.btn_done.configure(state=tk.DISABLED)
+                    self.btn_stop.configure(state=tk.DISABLED)
+            except Exception as e:
+                # 单条消息处理失败不能拖垮整个队列循环
+                try:
+                    self.log_text.insert(tk.END, f"[错误] 界面更新失败: {e}\n")
+                except Exception:
+                    pass
         self.root.after(100, self._drain_queue)
 
     # ------------------------------------------------------------------ #
+    def _on_url_changed(self, *args) -> None:
+        """输入 https 地址时，自动后台检测同域名的 http 是否开启。"""
+        raw = self.url_var.get().strip()
+        if not raw.startswith("https://"):
+            self.http_check_var.set("")
+            self._http_check_url = ""
+            if hasattr(self, "btn_http_grab"):
+                self.btn_http_grab.configure(state=tk.DISABLED)
+            return
+        # 防抖：地址变化后延迟 0.8 秒再检测，避免每敲一个字符都请求
+        self._http_check_url = raw
+        if hasattr(self, "_http_check_job") and self._http_check_job:
+            try:
+                self.root.after_cancel(self._http_check_job)
+            except Exception:
+                pass
+        self._http_check_job = self.root.after(800, lambda: threading.Thread(
+            target=self._check_http_open, args=(raw,), daemon=True).start())
+
+    def _check_http_open(self, https_url: str) -> None:
+        """检测 https 页面对应的 http 端口是否可访问（不解密，只看通道是否开启）。"""
+        import ssl
+        import socket
+        from urllib.parse import urlparse
+
+        def set_msg(text):
+            # 跨线程更新 UI 必须通过队列，由 _drain_queue 在主线程处理
+            self.msg_queue.put(("http_check", text))
+
+        try:
+            p = urlparse(https_url)
+            host = p.hostname
+            if not host:
+                return
+            set_msg("🔍 正在检测该域名 HTTP 通道是否开启...")
+            result = []
+
+            # 尝试 http://host:80
+            try:
+                s = socket.create_connection((host, 80), timeout=3)
+                s.close()
+                result.append("✅ HTTP 80 端口开放")
+            except Exception:
+                result.append("❌ HTTP 80 端口未开放/不可达")
+
+            # 用 HTTP 协议访问根路径，看是否返回响应或跳转
+            try:
+                import urllib.request
+                class NoRedirect(urllib.request.HTTPRedirectHandler):
+                    def redirect_request(self, req, fp, code, msg, headers, newurl):
+                        return None
+                opener = urllib.request.build_opener(NoRedirect)
+                req = urllib.request.Request(f"http://{host}/", headers={"User-Agent": "Mozilla/5.0"})
+                try:
+                    resp = opener.open(req, timeout=4)
+                    status = resp.status
+                    loc = resp.headers.get("Location", "")
+                    if status in (301, 302, 303, 307, 308):
+                        result.append(f"↪️ HTTP 可访问，但自动跳转到 HTTPS（{status} → {loc[:40]}），属于常见安全配置")
+                    else:
+                        result.append(f"⚠️ HTTP 直接可访问（HTTP {status}），未强制 HTTPS —— 建议关注")
+                except urllib.error.HTTPError as he:
+                    if he.code in (301, 302, 303, 307, 308):
+                        result.append(f"↪️ HTTP 跳转到 HTTPS（{he.code}），配置正常")
+                    else:
+                        result.append(f"⚠️ HTTP 可访问（HTTP {he.code}），未强制 HTTPS")
+            except Exception as e:
+                result.append(f"ℹ️ HTTP 访问检测: {str(e)[:50]}")
+
+            msg = "  |  ".join(result)
+            if "未强制" in msg or "80 端口开放" in msg:
+                msg += "  ⚠️ 建议：全站强制 HTTPS，关闭 HTTP 明文通道"
+            set_msg(msg)
+        except Exception as e:
+            set_msg(f"HTTP 检测失败: {e}")
+
     def on_start(self) -> None:
         url = self.url_var.get().strip()
         if not url:
@@ -166,6 +279,7 @@ class App:
             messagebox.showinfo("提示", "已有抓取会话在运行，请先点击【停止】。")
             return
 
+        self._is_http_mode = False
         self.btn_start.configure(state=tk.DISABLED)
         self.btn_done.configure(state=tk.NORMAL)
         self.btn_stop.configure(state=tk.NORMAL)
@@ -202,13 +316,49 @@ class App:
             try:
                 s = self.session
                 s.parse_requests()
+                # 主动补充抓取页面所有 JS（含 SPA 的懒加载 chunk），确保加密逻辑不被遗漏
+                try:
+                    s.fetch_all_page_js()
+                except Exception as e:
+                    self._log(f"补充抓取JS失败（不影响主分析）: {e}")
                 reqs = s.snapshot()
                 jss = s.js_snapshot()
-                self._log(f"共捕获 {len(reqs)} 个请求，{len(jss)} 个 JS 脚本")
+                self._captured_requests = reqs
+                # 统计抓到的 HTTP（非 HTTPS）请求数量
+                http_count = sum(1 for r in reqs if getattr(r, "url", "").startswith("http://"))
+                self._http_count = http_count
+                self._log(f"共捕获 {len(reqs)} 个请求，{len(jss)} 个 JS 脚本，其中 HTTP 明文请求 {http_count} 个")
                 result = analyze(reqs, jss, s.url)
                 report = format_report(result, s.url)
+                if getattr(s, "page_load_failed", False):
+                    warn = ("⚠️⚠️⚠️ 页面加载失败 ⚠️⚠️⚠️\n"
+                            "目标站点未能正常加载（可能限制外网访问/需要内网/网络不可达），\n"
+                            "以下结论基于错误页的少量请求，不可作为测评依据。\n"
+                            + "=" * 70 + "\n\n")
+                    report = warn + report
+                if getattr(self, "_is_http_mode", False):
+                    # HTTP 协议专项模式：给报告加 HTTP 通道分析头部
+                    header = (
+                        "=" * 70 + "\n"
+                        "HTTP 协议登录加密分析报告\n"
+                        "=" * 70 + "\n"
+                        f"分析页面: {s.url}\n"
+                        "通道说明: 本次通过 http:// 明文协议抓取，登录数据未经 TLS 保护。\n"
+                        + "=" * 70 + "\n\n"
+                    )
+                    report = header + report
+                    self.msg_queue.put(("status", "HTTP 协议分析完成"))
+                else:
+                    self.msg_queue.put(("status", "分析完成"))
                 self.msg_queue.put(("done", (result, report, len(reqs), len(jss))))
-                self.msg_queue.put(("status", "分析完成"))
+                # 分析完成后自动关闭抓包浏览器 —— Dock 图标随之消失，无需手动移除
+                try:
+                    s.stop()
+                    self.session = None
+                    self.msg_queue.put(("log", "已自动关闭抓包浏览器"))
+                    self.msg_queue.put(("session_closed", ""))
+                except Exception:
+                    pass
             except Exception as e:
                 self._log(f"分析出错: {e}")
                 self.msg_queue.put(("status", f"分析失败: {e}"))
@@ -232,13 +382,22 @@ class App:
         self.summary.configure(state=tk.NORMAL)
         self.summary.delete("1.0", tk.END)
         self.summary.insert(tk.END, summary)
-        self.summary.tag_add("risk", "2.5", "2.5+6")
-        self.summary.tag_config("risk", foreground=color, font=_font(11, bold=True))
+        # 动态定位"风险等级"所在行再高亮（结论可能多行，行号不固定）
+        risk_line = None
+        for i, line in enumerate(summary.split("\n"), start=1):
+            if line.startswith("风险等级"):
+                risk_line = i
+                break
+        if risk_line:
+            self.summary.tag_add("risk", f"{risk_line}.0", f"{risk_line}.end")
+            self.summary.tag_config("risk", foreground=color, font=_font(11, bold=True))
         self.summary.configure(state=tk.DISABLED)
 
         self.result_text.delete("1.0", tk.END)
         self.result_text.insert(tk.END, report)
-        self.count_var.set(f"捕获请求 {nreq} 条 · JS 脚本 {njs} 个")
+        http_count = getattr(self, "_http_count", 0)
+        self.count_var.set(f"捕获请求 {nreq} 条 · JS 脚本 {njs} 个 · HTTP 明文 {http_count} 条")
+
 
     def on_stop(self) -> None:
         if self.session:
@@ -249,6 +408,50 @@ class App:
         self.btn_done.configure(state=tk.DISABLED)
         self.btn_stop.configure(state=tk.DISABLED)
         self.status_var.set("已停止")
+
+    def on_http_grab(self) -> None:
+        """点击后：用 http:// 协议重新打开页面抓取，生成 HTTP 协议分析报告。"""
+        raw = self.url_var.get().strip()
+        if not raw:
+            messagebox.showwarning("提示", "请先输入登录页面地址。")
+            return
+        # 构造 http:// 地址
+        from urllib.parse import urlparse, urlunparse
+        p = urlparse(raw)
+        http_url = urlunparse(("http", p.netloc or raw, p.path, p.params, p.query, ""))
+
+        # 停掉可能存在的旧会话
+        if self.session is not None:
+            try:
+                self.session.stop()
+            except Exception:
+                pass
+            self.session = None
+
+        self._is_http_mode = True
+        self.url_var.set(http_url)
+        self.status_var.set("正在用 HTTP 协议重新打开页面...")
+        self.log_text.delete("1.0", tk.END)
+        self._log(f"切换到 HTTP 协议抓取: {http_url}")
+        self.result_text.delete("1.0", tk.END)
+        self.summary.configure(state=tk.NORMAL)
+        self.summary.delete("1.0", tk.END)
+        self.summary.configure(state=tk.DISABLED)
+
+        def worker():
+            try:
+                s = LoginCaptureSession(http_url, log_callback=self._log)
+                s.start()
+                self.session = s
+                self.msg_queue.put(("status", "HTTP 页面已打开，请在 Chrome 中登录，完成后点【完成并分析】"))
+                self.btn_start.configure(state=tk.DISABLED)
+                self.btn_done.configure(state=tk.NORMAL)
+                self.btn_stop.configure(state=tk.NORMAL)
+            except Exception as e:
+                self._log(f"HTTP 抓取启动失败: {e}")
+                self.msg_queue.put(("status", f"启动失败: {e}"))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def on_export(self) -> None:
         if not self.report_text:

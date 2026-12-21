@@ -4,7 +4,7 @@
 登录密码加密方式分析器。
 
 输入：抓到的网络请求（CDP Network 事件）+ 页面 JS 源码。
-输出：结构化的加密方式判定 + 证据 + 等保测评建议。
+输出：结构化的加密方式判定 + 证据 + 整改建议。
 
 判定分两条证据链：
   1. 数据包证据：登录 POST 的请求体 / URL 参数中，密码字段的值长什么样
@@ -46,6 +46,7 @@ class RequestRecord:
     is_login: bool = False
     password_field: str = ""
     password_value: str = ""
+    encoding: str = ""                 # 请求体整体编码方式，如 "Base64(JSON 整体编码)"
 
 
 @dataclass
@@ -66,7 +67,7 @@ class AnalysisResult:
     encryption_methods: List[str]      # 识别出的加密方式列表
     transport_security: str            # HTTPS / HTTP 及说明
     findings: List[Finding]
-    recommendation: str                # 整改/测评建议
+    recommendation: str                # 整改建议
     login_request: Optional[RequestRecord] = None
 
 
@@ -234,7 +235,7 @@ def classify_value(value: str, field_name: str = "") -> Tuple[str, str, Finding]
     # --- 固定长度十六进制：MD5 / SHA1 / SHA256 / SHA512 / SM3 ---
     if HEX32_RE.match(v):
         return "MD5（32位十六进制）", "high", Finding(
-            "packet", "MD5 摘要", "密码值恰好为 32 位十六进制，符合 MD5 摘要特征。MD5 已被证明不安全（可碰撞、可彩虹表破解），等保测评中一般不认为满足密码传输保护要求。",
+            "packet", "MD5 摘要", "密码值恰好为 32 位十六进制，符合 MD5 摘要特征。MD5 已被证明不安全（可碰撞、可彩虹表破解），一般不认为满足密码传输保护要求。",
             "high", f"{field_name}={v}")
     if HEX40_RE.match(v):
         return "SHA-1（40位十六进制）", "high", Finding(
@@ -299,12 +300,13 @@ def classify_value(value: str, field_name: str = "") -> Tuple[str, str, Finding]
         except Exception:
             pass
 
-    # --- AES/分组加密的 Hex 形式（16 字节倍数、高熵、非标准哈希长度） ---
-    if re.fullmatch(r"[0-9a-fA-F]+", v) and raw_len % 32 == 0 and raw_len not in (32, 40, 64, 96, 128):
-        if _entropy(v) > 3.5:
+    # --- AES/分组加密的 Hex 形式（高熵十六进制长串，非标准哈希长度） ---
+    # 注意：要放在"明文"判断之前，否则 60 位、61 位这类非 16 倍数的 hex 密文会被误判为明文。
+    if re.fullmatch(r"[0-9a-fA-F]+", v) and raw_len >= 24 and raw_len not in (32, 40, 64, 96, 128):
+        if _entropy(v) > 3.2:
             return "AES / 分组加密（Hex 密文）", "medium", Finding(
                 "packet", "疑似 AES 密文（Hex）",
-                f"密码值为 {raw_len} 位高熵十六进制，长度为 16 字节分组的整数倍，符合 AES/分组加密的 Hex 输出特征。",
+                f"密码值为 {raw_len} 位高熵十六进制字符串，非标准哈希长度，符合 AES/分组加密的 Hex 输出特征。",
                 "medium", f"{field_name}={v[:50]}...")
 
     # --- RSA 大整数十进制 ---
@@ -317,7 +319,7 @@ def classify_value(value: str, field_name: str = "") -> Tuple[str, str, Finding]
     if raw_len <= 64:
         return "明文（未加密）", "high", Finding(
             "packet", "密码疑似明文传输",
-            "密码值为可读短文本，未观察到任何哈希、编码或加密特征。属于明文传输，等保测评中属于高风险项。",
+            "密码值为可读短文本，未观察到任何哈希、编码或加密特征。属于明文传输，属于高风险项。",
             "high", f"{field_name}={v if len(v) <= 20 else v[:20] + '...'}")
 
     # --- 其它高熵长串 ---
@@ -366,17 +368,31 @@ def analyze_js(js_sources: List[Dict[str, str]]) -> List[Finding]:
     findings: List[Finding] = []
     seen = set()
 
-    # 识别第三方/压缩库，避免把库自身包含的算法误判为页面实际使用的算法。
+    # 识别第三方库，避免把库自带的算法误判为页面实际使用的算法。
+    # 注意：不能因为"单行压缩"就过滤 —— 现代 SPA（Vue/React）的第一方业务代码
+    # 本身就是压缩成单行的，加密逻辑（如硬编码密钥）恰恰藏在这些文件里。
     def is_vendor(url: str, code: str) -> bool:
         u = url.lower()
-        if any(tag in u for tag in (".min.js", "cdn", "node_modules", "lib/", "vendor/", "jquery", "crypto-js", "jsencrypt")):
+        # 注意：不能因为 URL 里含 jquery/crypto-js 等字样就过滤 —— 第一方页面
+        # 也可能叫 jquery.login.js / crypto-js-util.js 之类，里面恰恰有业务加密逻辑。
+        # 只有明确的 CDN / node_modules 路径，或"体积巨大 + 全是库定义"才当第三方库。
+        cdn_paths = ("cdn.", "cdnjs", "unpkg.com", "jsdelivr", "/node_modules/", "/vendor/")
+        if any(tag in u for tag in cdn_paths):
             return True
-        # 极长单行 + 高符号密度 => 压缩库
-        if len(code) > 6000 and max((len(line) for line in code.splitlines()[:20]), default=0) > 3000:
+        # 体积巨大（>200KB）且没有明确业务证据的，视为库文件
+        if len(code) > 200000 and not strong_business_evidence(code):
             return True
         return False
 
-    first_party = [s for s in js_sources if not is_vendor(s.get("url", ""), s.get("code", ""))]
+    # 含任何加密函数调用/密钥硬编码证据的代码强制保留
+    def strong_business_evidence(code: str) -> bool:
+        return bool(re.search(
+            r"(AES\.encrypt|CryptoJS\.\w+|hex_md5|hex_sha1|JSEncrypt|setPublicKey|"
+            r"sm2|sm3|sm4|\.parse\(['\"][A-Za-z0-9+/=]{8,64}['\"])",
+            code, re.I))
+
+    first_party = [s for s in js_sources
+                   if (not is_vendor(s.get("url", ""), s.get("code", ""))) or strong_business_evidence(s.get("code", ""))]
 
     for src in first_party:
         url = src.get("url", "")
@@ -394,17 +410,60 @@ def analyze_js(js_sources: List[Dict[str, str]]) -> List[Finding]:
                     evidence=f"来源: {url[-120:]}" if url else "来源: 内联脚本",
                 ))
 
-    # 查找硬编码密钥的强信号（仅第一方代码）
+    # 精确识别 CryptoJS 硬编码密钥 / IV + 加密模式（关键证据）
+    # 典型：CryptoJS.enc.Utf8.parse("0123456789abcdef") 作 key，配合 AES.encrypt + CBC/PKCS7
     for src in first_party:
         code = src.get("code", "")
         url = src.get("url", "")
-        if re.search(r"(secretKey|aesKey|privateKey|publicKey|encryptKey|密钥|key\s*[:=]\s*['\"][A-Za-z0-9+/=]{16,}['\"])", code, re.I):
+        if not code:
+            continue
+        # 提取所有 Utf8.parse("...") 的字面量（多为 key/iv）
+        parses = re.findall(r"\.parse\(['\"]([A-Za-z0-9+/=_\-]{8,64})['\"]\)", code)
+        # 提取加密模式与 padding
+        mode_m = re.search(r"mode\s*:\s*[\w.]*mode\.(CBC|ECB|CFB|OFB|CTR)", code, re.I)
+        pad_m = re.search(r"padding\s*:\s*[\w.]*pad\.(Pkcs7|Iso97971|AnsiX923|Iso10126|ZeroPadding|NoPadding)", code, re.I)
+        has_aes = bool(re.search(r"AES\.encrypt|\bAES\b", code))
+        if has_aes and parses:
+            key_iv = ", ".join(f'"{p}"' for p in parses[:6])
+            mode = mode_m.group(1) if mode_m else "未知"
+            padding = pad_m.group(1) if pad_m else "未知"
             findings.append(Finding(
-                "code", "疑似前端硬编码密钥",
-                "页面 JS 中发现疑似硬编码的密钥/公私钥字符串。若加密密钥写死在前端，攻击者可直接取出密钥解密或伪造请求，加密形同虚设。",
-                "high", evidence=f"来源: {url[-120:]}" if url else "来源: 内联脚本",
+                "code", "AES 加密密钥/IV 硬编码在前端（高危）",
+                f"页面 JS 中发现 AES 加密，且密钥/IV 疑似硬编码为 {key_iv}，加密模式 {mode}，填充 {padding}。"
+                "密钥与 IV 直接写在前端代码中，任何访问者都能获取，可离线解密或伪造加密密码，加密保护形同虚设。",
+                "high", evidence=f"来源: {url[-120:] if url else '内联脚本'}; parse字面量: {key_iv}",
             ))
             break
+
+    # 兜底：其它形式的硬编码密钥信号
+    # 注意：RSA/SM2 公钥本来就是公开的，写在 front-end 是正常设计，不算漏洞；
+    # 只有对称算法（AES/DES/SM4）的密钥/IV 硬编码才构成"加密形同虚设"。
+    if not any("硬编码" in f.name for f in findings):
+        for src in first_party:
+            code = src.get("code", "")
+            url = src.get("url", "")
+            # 排除纯公钥场景
+            only_public = bool(re.search(r"setPublicKey|RSA\b|SM2\b", code)) and \
+                          not re.search(r"AES\.encrypt|SM4\.encrypt|DES\.encrypt|aesKey|secretKey", code, re.I)
+            if only_public:
+                findings.append(Finding(
+                    "code", "RSA/SM2 公钥加密（公钥公开属正常设计）",
+                    "页面使用非对称加密（RSA/SM2）。公钥可公开分发，前端硬编码公钥本身不构成漏洞；"
+                    "安全性取决于私钥保管（应在服务端）与填充方式。",
+                    "medium", evidence=f"来源: {url[-120:]}" if url else "来源: 内联脚本",
+                ))
+                break
+            if re.search(r"(secretKey|aesKey|privateKey|encryptKey|密钥)", code, re.I) and \
+               re.search(r"(AES|DES|SM4|TripleDES)\.(encrypt|decrypt)", code) and \
+               re.search(r"(enc\.Utf8\.parse|enc\.Hex\.parse)\(['\"][A-Za-z0-9+/=]{8,64}['\"]\)", code):
+                # 三个条件同时满足：提到密钥 + 有对称加密调用 + 有密钥字面量
+                findings.append(Finding(
+                    "code", "疑似前端硬编码对称密钥",
+                    "页面 JS 中同时存在对称加密调用（AES/DES/SM4）、密钥相关变量与密钥字面量，密钥疑似硬编码在前端。"
+                    "攻击者可直接取出解密或伪造请求，加密形同虚设。",
+                    "high", evidence=f"来源: {url[-120:]}" if url else "来源: 内联脚本",
+                ))
+                break
 
     return findings
 
@@ -427,20 +486,26 @@ def analyze(requests: List[RequestRecord], js_sources: List[Dict[str, str]],
     elif scheme == "http":
         transport = "HTTP 明文传输（高风险）"
         findings.append(Finding("transport", "使用 HTTP 明文传输",
-                                "登录页面通过 HTTP 提供，传输通道未加密，存在被嗅探/篡改风险。等保测评中属于高风险项。", "high", page_url))
+                                "登录页面通过 HTTP 提供，传输通道未加密，存在被嗅探/篡改风险，属于高风险项。", "high", page_url))
     else:
         transport = f"未知协议（{scheme or '无'}）"
 
     # --- 2. 找出登录请求 ---
+    # 优先选带非空密码值的登录请求；避免因为挑到一条空密码的请求而误判"未捕获"
     login_req: Optional[RequestRecord] = None
     for r in requests:
-        if r.is_login:
+        if r.is_login and r.password_value:
             login_req = r
             break
     if login_req is None:
-        # 退而求其次：找任何带密码字段的请求
         for r in requests:
             if r.password_value:
+                login_req = r
+                break
+    if login_req is None:
+        # 再退一步：任一带密码字段名的登录请求（即使值为空，也能佐证存在密码字段）
+        for r in requests:
+            if r.is_login or r.password_field:
                 login_req = r
                 break
 
@@ -449,6 +514,13 @@ def analyze(requests: List[RequestRecord], js_sources: List[Dict[str, str]],
     if login_req and login_req.password_value:
         name, conf, f = classify_value(login_req.password_value, login_req.password_field)
         packet_method = name
+        if getattr(login_req, "encoding", ""):
+            name = f"{login_req.encoding} → 内层 {name}"
+            f = Finding(
+                "packet", f"请求体整体编码：{login_req.encoding}",
+                f"登录请求的整个请求体被 {login_req.encoding}。解码后提取到密码字段，内层方式为：{classify_value(login_req.password_value, login_req.password_field)[0]}。",
+                "high", f"原始请求体片段: {login_req.post_data[:80]}",
+            )
         methods.append(name)
         findings.append(f)
 
@@ -456,6 +528,8 @@ def analyze(requests: List[RequestRecord], js_sources: List[Dict[str, str]],
         if "明文" in name and login_req.parsed_params:
             user_val = ""
             for k, v in login_req.parsed_params.items():
+                if k.startswith("_"):
+                    continue
                 if _is_username_key(k):
                     user_val = v
                     break
@@ -475,9 +549,16 @@ def analyze(requests: List[RequestRecord], js_sources: List[Dict[str, str]],
     # --- 4. JS 代码分析 ---
     js_findings = analyze_js(js_sources)
     findings.extend(js_findings)
+    # 代码证据放前面：代码能明确算法时，应优先于密文长度推测
     for f in js_findings:
         if f.name not in methods:
-            methods.append(f.name.replace("JS 中发现：", ""))
+            methods.insert(0, f.name.replace("JS 中发现：", ""))
+
+    # 代码已确认 AES 时，64 位 hex 不应再被当作 SHA-256/SM3（AES 密文同样是 64 位 hex）
+    code_confirms_aes = any("AES" in f.name for f in js_findings)
+    if code_confirms_aes:
+        methods = ["AES 密文（64位十六进制，代码佐证）" if "SHA-256 或 SM3" in m else m
+                   for m in methods]
 
     # --- 5. 综合判定 ---
     # 去重并合并同类项：数据包与代码都指向同一算法时只保留一个
@@ -503,6 +584,8 @@ def analyze(requests: List[RequestRecord], js_sources: List[Dict[str, str]],
             return "AES 加密"
         if "DES" in m:
             return "DES/3DES"
+        if "整体编码" in m and "→" in m:
+            return m  # 保留 "Base64(JSON 整体编码) → 内层 明文" 这类完整标签
         if "Base64" in m:
             return "Base64 编码"
         if "明文" in m:
@@ -513,20 +596,123 @@ def analyze(requests: List[RequestRecord], js_sources: List[Dict[str, str]],
 
     methods = list(dict.fromkeys(canonical(m) for m in methods))
 
+    # ---- 提炼"实际使用的加密算法"（结论要点，优先级从高到低）----
+    def primary_algo(ms):
+        """从识别到的特征中提炼出真正用于密码保护的主算法。"""
+        joined = " ".join(ms)
+        if "AES" in joined:
+            return "AES"
+        if "RSA" in joined or "SM2" in joined:
+            return "RSA" if "RSA" in joined else "SM2"
+        if "SM4" in joined:
+            return "SM4"
+        if "bcrypt" in joined:
+            return "bcrypt"
+        if "SHA-512" in joined:
+            return "SHA-512"
+        if "SHA-256" in joined or "SM3" in joined:
+            return "SM3" if "国密 SM3" in joined else "SHA-256"
+        if "SHA-1" in joined:
+            return "SHA-1"
+        if "MD5" in joined:
+            return "MD5"
+        if "DES" in joined:
+            return "DES/3DES"
+        if "Base64" in joined:
+            return "Base64"
+        if "明文" in joined:
+            return "明文"
+        return ""
+
+    # 从 JS 证据里提取 AES 的具体模式/密钥细节，拼成一句话
+    aes_detail = ""
+    key_finding = next((f for f in findings if "硬编码" in f.name and "密钥" in f.name), None)
+    if key_finding:
+        import re as _re
+        m_mode = _re.search(r"加密模式\s*(\w+)", key_finding.detail)
+        m_pad = _re.search(r"填充\s*(\w+)", key_finding.detail)
+        m_keys = _re.search(r"硬编码为\s*([^，。]+)", key_finding.detail)
+        parts = []
+        if m_mode and m_mode.group(1) != "未知":
+            parts.append(f"模式 {m_mode.group(1)}")
+        if m_pad and m_pad.group(1) != "未知":
+            parts.append(f"填充 {m_pad.group(1)}")
+        if m_keys:
+            parts.append(f"密钥/IV {m_keys.group(1)}")
+        if parts:
+            aes_detail = "（" + "，".join(parts) + "）"
+
+    algo = primary_algo(methods)
+    cipher_features = [m for m in methods if m not in
+                       ("AES 加密", "AES 密文（64位十六进制，代码佐证）", "Base64 编码", "分组加密模式参数")]
+
     if not methods:
-        verdict = "未能确定密码加密方式（未捕获登录包且页面 JS 中未发现明显加密特征）"
+        # 分情况给出可操作的诊断，而不是笼统的"未能确定"
+        n_req = len(requests)
+        n_js = len([s for s in js_sources if s.get("code")])
+        if n_req == 0:
+            verdict = ("未能确定密码加密方式（本次未捕获到任何网络请求）\n"
+                       f"诊断：请求 {n_req} 条 / JS 脚本 {n_js} 个")
+            risk_detail = ("浏览器可能未成功加载页面，或【完成并分析】时页面已关闭。"
+                           "请重新点击【开始抓取】，确认 Chrome 窗口已打开页面并完成登录后再分析。")
+        elif login_req is None:
+            verdict = (f"未能确定密码加密方式（捕获 {n_req} 条请求，但未识别到登录提交）\n"
+                       f"诊断：请求 {n_req} 条 / JS 脚本 {n_js} 个 / 含密码字段的请求 0 条")
+            risk_detail = ("没有抓到包含密码字段的登录请求。可能原因："
+                           "① 尚未在浏览器中点击登录；② 登录由新窗口/iframe 发出未被捕获；"
+                           "③ 密码字段名不常见（可在下方请求清单中人工核对）。"
+                           "请在 Chrome 窗口中完成一次登录后重新点击【完成并分析】。")
+        elif n_js == 0:
+            verdict = (f"未能确定密码加密方式（抓到登录包但未获取到页面 JS）\n"
+                       f"诊断：请求 {n_req} 条 / JS 脚本 0 个")
+            risk_detail = ("抓到了登录请求，但未能获取页面 JS 代码，无法从代码层判断加密算法。"
+                           "可尝试重新分析一次，或改用「抓包文件分析」模式导入 pcapng。")
+        else:
+            verdict = (f"未能确定密码加密方式（抓到登录包与 {n_js} 个 JS，但均无明确加密特征）\n"
+                       f"诊断：请求 {n_req} 条 / JS 脚本 {n_js} 个")
+            risk_detail = ("已抓到登录请求且分析了页面 JS，但未发现明文、常见哈希或加密算法特征。"
+                           "可能是自定义混淆算法，建议用「保存未识别数据包」保存原始报文后人工分析。")
         risk_level = "未知"
-        risk_detail = "需要重新抓取：打开页面后输入任意测试账号密码并点击登录，确保捕获到登录 POST 请求。"
     else:
-        verdict = "检测到：" + " + ".join(methods[:4])
+        # 第一句：明确使用什么加密；第二句：列出检测到的特征
+        if algo:
+            first = f"密码使用 {algo} 加密{aes_detail}"
+            if key_finding and "硬编码" in key_finding.name:
+                first += "，但密钥硬编码在前端"
+        else:
+            first = "未能确定具体加密算法"
+        feats = "、".join(methods) if methods else "无"
+        verdict = f"{first}\n检测到：{feats}"
+
+        # 重要前提：若本次没有捕获到任何登录提交，JS 里扫到的算法只是"页面里存在"，
+        # 不能断言"密码就是这样加密的"。结论降级为参考信息，风险不给高风险。
+        no_login_submit = (login_req is None) or (not login_req.password_value)
 
         # 风险判定
         strong = any(m in ("RSA",) or "RSA" in m or "SM2" in m or "SM4" in m or "AES" in m or "SHA-256" in m or "SHA-512" in m for m in methods)
         weak = any("MD5" in m or "SHA-1" in m or "明文" in m or "Base64" in m or "DES" in m for m in methods)
+        # 代码层发现对称密钥前端硬编码 → 加密形同虚设，直接高风险
+        hardcoded_key = bool(key_finding and "硬编码" in key_finding.name and "密钥" in key_finding.name)
 
-        if "明文" in " ".join(methods) or "Base64" in " ".join(methods):
+        if no_login_submit and not hardcoded_key:
+            # 未捕获登录提交：JS 特征仅作参考，不下高风险结论
+            risk_level = "中"
+            risk_detail = ("未捕获到实际的登录提交，以上算法为页面 JS 中检测到的特征，仅供参考；"
+                           "请在浏览器中完成一次登录后再分析，才能确定密码的实际加密方式。")
+            # 结论措辞也降级
+            if algo:
+                verdict = (f"页面 JS 中检测到 {algo} 加密（本次未捕获登录提交，仅供参考）\n"
+                           f"检测到：{feats}")
+            else:
+                verdict = f"未能确定具体加密算法（本次未捕获登录提交）\n检测到：{feats}"
+        elif hardcoded_key:
             risk_level = "高"
-            risk_detail = "密码以明文或仅 Base64 编码方式传输，等同于未加密，极易被嗅探获取，等保测评中属于高风险项。"
+            risk_detail = ("页面 JS 中发现加密算法密钥/IV 硬编码在前端（" +
+                           (key_finding.detail[:80] if key_finding else "密钥直接写在代码中") +
+                           "）。攻击者可直接读取密钥解密密码或伪造请求，前端加密形同虚设，属于高风险项。")
+        elif "明文" in " ".join(methods) or "Base64" in " ".join(methods):
+            risk_level = "高"
+            risk_detail = "密码以明文或仅 Base64 编码方式传输，等同于未加密，极易被嗅探获取，属于高风险项。"
         elif weak and not strong:
             risk_level = "中高"
             risk_detail = "使用了 MD5/SHA-1/DES 等已被证明不安全或强度不足的算法，且未发现更强的加密保护，不满足强密码保护要求。"
@@ -578,7 +764,7 @@ def analyze(requests: List[RequestRecord], js_sources: List[Dict[str, str]],
 # --------------------------------------------------------------------------- #
 
 def format_report(result: AnalysisResult, page_url: str) -> str:
-    """生成可读的文本报告（可直接贴进测评记录）。"""
+    """生成可读的文本报告。"""
     lines = []
     lines.append("=" * 72)
     lines.append("登录密码加密方式检测报告")
@@ -618,7 +804,7 @@ def format_report(result: AnalysisResult, page_url: str) -> str:
             ev = f.evidence if len(f.evidence) < 200 else f.evidence[:200] + "..."
             lines.append(f"     证据: {ev}")
     lines.append("")
-    lines.append("【测评建议 / 整改建议】")
+    lines.append("【安全建议 / 整改建议】")
     for line in result.recommendation.split("\n"):
         lines.append(f"  {line}")
     lines.append("=" * 72)
